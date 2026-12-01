@@ -1,0 +1,69 @@
+{
+  "browser": {
+    "cdp_base": "http://127.0.0.1:9222",
+    "create_url": "https://fxg.jinritemai.com/ffa/g/create?version=old"
+  },
+  "listing": {
+    "title_prefix_to_strip": "【甄选品质】",
+    "short_title": "",
+    "short_title_template": "{category}干货煲汤食材",
+    "short_title_max": 24,
+    "stock": 1000,
+    "shelf_life_months": null,
+    "shelf_life_fallback": 3,
+    "produce_date": {
+      "enabled": true,
+      "months_before": 1,
+      "months_after": 1,
+      "use_collected_if_present": false
+    },
+    "product_standard_code": {
+      "value": null,
+      "fallback_pool": [
+        "GB/T20981",
+        "T/SDSZ009",
+        "GB/T 22475",
+        "Q/YZOY0003S",
+        "GB 17400",
+        "SB/T10614",
+        "GB19300",
+        "Q/RRYP 0003S"
+      ]
+    },
+    "ingredients": {
+      "value": null,
+      "fallback": "详情见包装"
+    },
+    "order_stock_count": "付款减库存",
+    "freight_template": "销量模板",
+    "after_sale_policy": [
+      "7天无理由退货（一次性包装未破损）",
+      "7天无理由退货"
+    ],
+    "never_click_publish": true,
+    "skip_if_brand_required": true,
+    "delivery_mode": "现货",
+    "delivery_time": "48小时",
+    "detail_batch": 8
+  },
+  "images": {
+    "convert_to_jpg": true,
+    "quality": 92,
+    "make_3to4_main": true,
+    "detail_limit": 50
+  },
+  "workdir": "runs",
+  "save_draft": false,
+  "min_free_mb": 1200,
+  "video": {
+    "enabled_note": "界面上勾选「顺带生成主图视频」才生效",
+    "ratio": "1:1",
+    "duration": 12,
+    "size": 1080
+  },
+  "guard": {
+    "enabled": true,
+    "review_html": true,
+    "extra_words": []
+  }
+}

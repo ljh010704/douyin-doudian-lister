@@ -1,0 +1,35 @@
+# 产物与打包中间文件
+dist/
+build/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行数据：采集结果、商品图、日志（体积大且含商品信息，不进仓库）
+runs/
+*.log
+*.bak
+*.bak.*
+
+# 浏览器配置目录（含登录 cookie，绝对不能提交）
+chrome-cdp-profile/
+*.cookie
+cookies*.txt
+
+# 媒体产物
+*.mp4
+*.jpg
+*.jpeg
+*.png
+*.webp
+review.html
+
+# 系统杂项
+.DS_Store
+Thumbs.db
+desktop.ini
