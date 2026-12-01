@@ -8,11 +8,20 @@ import base64
 import json
 import os
 import time
+from urllib.parse import urlparse
 
 import requests
 import websocket
 
 BASE = "http://127.0.0.1:9222"
+
+
+def configure(cdp_base=None):
+    """更新 CDP 地址（从 config.json 的 browser.cdp_base 读取）。"""
+    global BASE
+    if cdp_base:
+        BASE = str(cdp_base).rstrip("/")
+    return BASE
 
 
 def is_available():
@@ -55,18 +64,46 @@ CHROME_PATHS = [
 PROFILE_DIR = os.path.expandvars(r"%USERPROFILE%\chrome-cdp-profile")
 
 
-def ensure_browser(timeout=40):
-    """确保调试浏览器在线；不在就拉起来。返回是否可用。"""
+def _cdp_port():
+    try:
+        return urlparse(BASE).port or 9222
+    except Exception:
+        return 9222
+
+
+def _spawn_detached(cmd):
+    """独立拉起浏览器进程，避免关闭/重启上货助手时连带杀掉 Chrome。"""
+    import subprocess
+    kwargs = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+        try:
+            return subprocess.Popen(cmd, creationflags=detached | new_group | breakaway, **kwargs)
+        except OSError:
+            return subprocess.Popen(cmd, creationflags=detached | new_group, **kwargs)
+    return subprocess.Popen(cmd, start_new_session=True, **kwargs)
+
+
+def ensure_browser(timeout=40, cdp_base=None):
+    """确保调试浏览器在线；不在就独立拉起来。返回是否可用。"""
+    if cdp_base:
+        configure(cdp_base)
     if is_available():
         return True
     exe = next((p for p in CHROME_PATHS if os.path.exists(p)), None)
     if not exe:
         return False
-    import subprocess
-    subprocess.Popen([exe, "--remote-debugging-port=9222", "--disable-gpu",
-                      "--restore-last-session",
-                      f"--user-data-dir={PROFILE_DIR}", "https://www.douyin.com"],
-                     close_fds=True)
+    port = _cdp_port()
+    _spawn_detached([exe, f"--remote-debugging-port={port}", "--disable-gpu",
+                     "--restore-last-session",
+                     f"--user-data-dir={PROFILE_DIR}", "https://www.douyin.com"])
     for _ in range(timeout):
         time.sleep(1)
         if is_available():
@@ -86,6 +123,8 @@ class Page:
                 ws_url, timeout=120, max_size=80 * 1024 * 1024)
             self._id = 0
             self._events = []
+            self._event_seq = 0
+            self._max_events = 500
             return
         ts = tabs()
         if target_id:
@@ -124,6 +163,8 @@ class Page:
             t["webSocketDebuggerUrl"], timeout=120, max_size=80 * 1024 * 1024)
         self._id = 0
         self._events = []
+        self._event_seq = 0
+        self._max_events = 500
 
     def reconnect(self):
         """页面跳转/WS 失效后重连同一标签页。"""
@@ -145,6 +186,42 @@ class Page:
             t["webSocketDebuggerUrl"], timeout=120, max_size=80 * 1024 * 1024)
         self._id = 0
         self._events = []
+        self._event_seq = 0
+
+    def _append_event(self, msg):
+        self._event_seq += 1
+        self._events.append((self._event_seq, msg))
+        if len(self._events) > self._max_events:
+            self._events = self._events[-self._max_events:]
+
+    def _wait_for_event(self, method_name, after_seq, timeout=10):
+        """主动消费 WS 推送直到收到指定事件，避免竞态死等。"""
+        for seq, ev in self._events:
+            if seq > after_seq and ev.get("method") == method_name:
+                return ev
+        deadline = time.time() + timeout
+        old_timeout = getattr(self.ws, "gettimeout", lambda: 120)()
+        try:
+            while time.time() < deadline:
+                rem = max(0.05, min(0.5, deadline - time.time()))
+                if hasattr(self.ws, "settimeout"):
+                    self.ws.settimeout(rem)
+                try:
+                    raw = self.ws.recv()
+                except (websocket.WebSocketTimeoutException, TimeoutError):
+                    continue
+                msg = json.loads(raw)
+                if "method" in msg:
+                    self._append_event(msg)
+                    if msg.get("method") == method_name:
+                        return msg
+        finally:
+            if hasattr(self.ws, "settimeout"):
+                try:
+                    self.ws.settimeout(old_timeout if old_timeout is not None else 120)
+                except Exception:
+                    pass
+        return None
 
     def call(self, method, **params):
         try:
@@ -166,7 +243,7 @@ class Page:
                     raise RuntimeError(f"{method}: {msg['error']}")
                 return msg.get("result", {})
             if "method" in msg:
-                self._events.append(msg)
+                self._append_event(msg)
 
     def eval(self, expr):
         r = self.call("Runtime.evaluate", expression=expr, returnByValue=True,
@@ -195,7 +272,7 @@ class Page:
         self.call("Network.enable")
 
     def drain_events(self):
-        events = self._events
+        events = [ev for _, ev in self._events]
         self._events = []
         return events
 
@@ -222,7 +299,7 @@ class Page:
             target = f"document.querySelector({sel})"
 
         self.call("Page.enable")
-        base = len(self._events)
+        after_seq = self._event_seq
         self.call("Page.setInterceptFileChooserDialog", enabled=True)
         try:
             clicked = self.eval(
@@ -230,14 +307,7 @@ class Page:
                 f" if (!el) return 'not-found'; el.click(); return 'ok'; }})()")
             if clicked != "ok":
                 raise RuntimeError(f"未找到上传控件: {selector_or_index}")
-            ev = None
-            deadline = time.time() + 10
-            while time.time() < deadline:
-                ev = next((e for e in self._events[base:]
-                           if e.get("method") == "Page.fileChooserOpened"), None)
-                if ev:
-                    break
-                time.sleep(0.2)
+            ev = self._wait_for_event("Page.fileChooserOpened", after_seq, timeout=10)
             if not ev:
                 raise RuntimeError("文件选择器拦截未触发 (Page.fileChooserOpened)")
             backend = ev["params"].get("backendNodeId")
@@ -254,7 +324,7 @@ class Page:
         js_finder: 返回目标元素的 JS 表达式（如 "document.querySelector(...)"）。
         """
         self.call("Page.enable")
-        base = len(self._events)
+        after_seq = self._event_seq
         self.call("Page.setInterceptFileChooserDialog", enabled=True)
         try:
             clicked = self.eval(
@@ -263,14 +333,7 @@ class Page:
                 f" el.scrollIntoView({{block:'center'}}); el.click(); return 'ok'; }})()")
             if clicked != "ok":
                 raise RuntimeError("未找到上传元素")
-            ev = None
-            deadline = time.time() + 10
-            while time.time() < deadline:
-                ev = next((e for e in self._events[base:]
-                           if e.get("method") == "Page.fileChooserOpened"), None)
-                if ev:
-                    break
-                time.sleep(0.2)
+            ev = self._wait_for_event("Page.fileChooserOpened", after_seq, timeout=10)
             if not ev:
                 raise RuntimeError("文件选择器拦截未触发")
             backend = ev["params"].get("backendNodeId")

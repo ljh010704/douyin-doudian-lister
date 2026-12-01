@@ -13,14 +13,29 @@ import time
 
 import websocket
 
+import cdp_client
 from cdp_client import Page, tabs
 
 
+def _apply_browser_cfg(cfg):
+    """同步 config.json 里的 browser.cdp_base，并返回 create_url。"""
+    bcfg = (cfg or {}).get("browser") or {}
+    if bcfg.get("cdp_base"):
+        cdp_client.configure(bcfg["cdp_base"])
+    return bcfg.get("create_url") or CREATE_URL
+
+
 def safe_eval(page, expr, retries=2):
-    """页面跳转/WS 超时容错执行：超时后重连标签页并重试，最终失败返回 None。"""
+    """页面跳转/WS 超时容错执行：超时或重连后 __al 丢失时自动重注入并重试，最终失败返回 None。"""
     for i in range(retries + 1):
         try:
-            return page.eval(expr)
+            res = page.eval(expr)
+            if isinstance(res, dict) and "__error__" in res and i < retries:
+                err = str(res.get("__error__", ""))
+                if "__al" in err or "Cannot read properties of undefined" in err:
+                    page.eval(JS_HELPERS)
+                    continue
+            return res
         except Exception:
             if i >= retries:
                 return None
@@ -30,6 +45,22 @@ def safe_eval(page, expr, retries=2):
                 page.eval(JS_HELPERS)
             except Exception:
                 return None
+
+
+def _clear_focused_input(page):
+    """清空当前已聚焦输入框的内容（Ctrl+A + Backspace），避免与已有文本拼接。"""
+    try:
+        page.call("Input.dispatchKeyEvent", type="keyDown", key="a", code="KeyA",
+                  windowsVirtualKeyCode=65, modifiers=2)
+        page.call("Input.dispatchKeyEvent", type="keyUp", key="a", code="KeyA",
+                  windowsVirtualKeyCode=65, modifiers=2)
+        page.call("Input.dispatchKeyEvent", type="keyDown", key="Backspace", code="Backspace",
+                  windowsVirtualKeyCode=8)
+        page.call("Input.dispatchKeyEvent", type="keyUp", key="Backspace", code="Backspace",
+                  windowsVirtualKeyCode=8)
+    except Exception:
+        pass
+
 
 CREATE_URL = "https://fxg.jinritemai.com/ffa/g/create?version=old"
 
@@ -226,16 +257,17 @@ return 'OK';
 """
 
 
-def get_page():
+def get_page(cfg=None):
     """定位抖店发布页标签；没有就自动开一个。"""
     from cdp_client import open_tab
+    create_url = _apply_browser_cfg(cfg)
     for part in ["ffa/g/create?version=old", "ffa/g/create", "morder/product/create"]:
         try:
             return Page(part)
         except RuntimeError:
             continue
     print("[填表] 未找到发布页标签，自动打开发布页…", flush=True)
-    open_tab(CREATE_URL)
+    open_tab(create_url)
     time.sleep(10)
     for part in ["ffa/g/create", "morder/product/create"]:
         try:
@@ -436,6 +468,8 @@ def pick_date_range(page, start, end):
         if not mouse_click(page, expr):
             return "NO_INPUT"
         time.sleep(0.8)
+        _clear_focused_input(page)
+        time.sleep(0.2)
         for ch in str(val):
             page.call("Input.dispatchKeyEvent", type="char", text=ch)
             time.sleep(0.05)
@@ -512,10 +546,11 @@ def set_title(page, title):
         f"(() => {{ const el = document.querySelector({json.dumps(TITLE_SEL)});"
         f" if (!el) return 'no-el'; el.focus(); return 'focused'; }})()")
     if r == "focused":
-        # 清空已有内容
+        # 清空已有内容，避免新旧标题拼接
         page.eval(
             f"(() => {{ const el = document.querySelector({json.dumps(TITLE_SEL)});"
             f" if (el && el.value) {{ el.select(); }} }})()")
+        _clear_focused_input(page)
         page.call("Input.insertText", text=title)
         time.sleep(0.8)
         val = page.eval(
@@ -722,7 +757,8 @@ def ensure_standard_product(page):
 def fill_material_stage(page, title, images, skip_ai_parse=False, cfg=None):
     """材料页：填标题、上传主图/辅助图/详情图，点确认继续生成。"""
     info = {"title": title, "uploaded": {}}
-    mem_guard()
+    min_mb = int((cfg or {}).get("min_free_mb", 1200)) if isinstance(cfg, dict) else 1200
+    mem_guard(min_mb)
     print("[填表] 素材页：填写标题…", flush=True)
     info["title_set"] = set_title(page, title)
 
@@ -747,7 +783,8 @@ def fill_material_stage(page, title, images, skip_ai_parse=False, cfg=None):
     if details:
         detail_slot = 5 if len(ins) > 5 else (len(ins) - 1 if ins else 5)
         # 详情图分批上传（每批 8 张），避免一次塞几十张把浏览器内存打满
-        batch = int((cfg or {}).get("detail_batch", 8)) if isinstance(cfg, dict) else 8
+        listing_cfg = (cfg.get("listing") if isinstance(cfg, dict) and isinstance(cfg.get("listing"), dict) else cfg) or {}
+        batch = max(1, int(listing_cfg.get("detail_batch", 8)))
         for i in range(0, len(details), batch):
             uploads.append((detail_slot, details[i:i + batch]))
         if len(details) > batch:
@@ -783,8 +820,13 @@ def fill_material_stage(page, title, images, skip_ai_parse=False, cfg=None):
     # 点继续生成：点完立刻高频轮询；平台生成表单通常 1-3 分钟，未出则补点
     # 品牌必须先在素材页定好，否则「继续生成」点了不生效
     try:
-        info["brand"] = ensure_brand(page)
+        b_status, b_detail = ensure_brand(page)
+        info["brand"] = (b_status, b_detail)
         print(f"[填表] 素材页品牌: {info['brand']}", flush=True)
+        if b_status == "skip":
+            raise SkipProduct(f"品牌必填且无可选「无品牌」（{b_detail}）")
+    except SkipProduct:
+        raise
     except Exception as e:
         info["brand"] = f"FAIL:{str(e)[:60]}"
 
@@ -1443,7 +1485,7 @@ def fill_fields(page, cfg, title, collected_params):
       })();
     """ % json.dumps(want, ensure_ascii=False))
 
-    # 运费模板（已符合则跳过）
+    # 运费模板（已符合则跳过；已有其他默认值时强制打开覆盖）
     freight = listing.get("freight_template", "销量模板")
     cur = js("return window.__al.getSelect('运费模板');")
     if not isinstance(cur, str):
@@ -1451,10 +1493,10 @@ def fill_fields(page, cfg, title, collected_params):
     if cur and freight in cur:
         out["运费模板"] = "ALREADY:" + cur
     else:
-        js("return window.__al.openSelect('运费模板');")
-        time.sleep(0.5)
-        out["运费模板"] = js(
-            "return window.__al.selectValue('运费模板'," + json.dumps(freight, ensure_ascii=False) + ");")
+        fr_res = set_select_by_label(page, "运费模板", [freight], force=True)
+        if not str(fr_res).startswith(("SELECTED", "ALREADY")):
+            fr_res = pick_select_option(page, "运费模板", freight, force_open=True)
+        out["运费模板"] = fr_res
 
     # 售后政策：必须是列表里第一个（最精确），平台默认值不算数
     policies = listing.get("after_sale_policy", [])
@@ -1545,11 +1587,13 @@ def read_page_title(page):
 def resume_tabs(cfg):
     """续填：对已打开的发布页逐个补填（人工选好标品后使用）。"""
     from cdp_client import Page, tabs
+    _apply_browser_cfg(cfg)
     ids = [t["id"] for t in tabs() if "ffa/g/create" in (t.get("url") or "")]
     out = []
     print(f"[续填] 发现 {len(ids)} 个发布页标签", flush=True)
     for i, tid in enumerate(ids, 1):
         rec = {"tab": i, "state": "", "fields": {}, "images": {}, "todo": 0}
+        page = None
         try:
             page = Page(target_id=tid)
             init(page)
@@ -1566,26 +1610,49 @@ def resume_tabs(cfg):
                         print(f"[续填] #{i} 仍缺「产品名称」标品，跳过", flush=True)
                         out.append(rec)
                         continue
-                ensure_brand(page)
+                b_status, b_detail = ensure_brand(page)
+                if b_status == "skip":
+                    rec["state"] = f"skipped:{b_detail}"
+                    print(f"[续填] #{i} {b_detail}，跳过", flush=True)
+                    out.append(rec)
+                    continue
                 save = safe_eval(page, CONTINUE_CLICK_JS)
                 print(f"[续填] #{i} 点继续生成: {save}", flush=True)
                 ok, _ = wait_form_or_cancel(page, timeout=180, ai_grace=25)
                 rec["state"] = "form" if ok else f"wait-fail:{form_state(page)}"
+            elif st == "parsing":
+                print(f"[续填] #{i} 正在 AI 解析中，等待或自动取消…", flush=True)
+                ok, _ = wait_form_or_cancel(page, timeout=180, ai_grace=25)
+                rec["state"] = "form" if ok else f"wait-fail:{form_state(page)}"
 
             if form_state(page) == "form":
+                rec["state"] = "form"
                 wait_editable(page, timeout=120)
-                ensure_brand(page)
+                b_status, b_detail = ensure_brand(page)
+                if b_status == "skip":
+                    rec["state"] = f"skipped:{b_detail}"
+                    print(f"[续填] #{i} {b_detail}，跳过", flush=True)
+                    out.append(rec)
+                    continue
                 title = read_page_title(page)
                 rec["title"] = title
                 rec["fields"] = fill_fields(page, cfg, title, {})
                 rec["images"] = ensure_form_images(page, {})
+                if cfg.get("save_draft", False):
+                    try:
+                        rec["draft"] = save_draft(page)
+                    except Exception as e:
+                        rec["draft"] = "FAIL:" + str(e)[:80]
                 t = safe_eval(page, "document.body.innerText.slice(0, 500)") or ""
-                m = __import__("re").search(r"共\s*(\d+)\s*项待完善", t if isinstance(t, str) else "")
+                m = re.search(r"共\s*(\d+)\s*项待完善", t if isinstance(t, str) else "")
                 rec["todo"] = int(m.group(1)) if m else 0
                 print(f"[续填] #{i} 完成，待完善 {rec['todo']} 项", flush=True)
         except Exception as e:
             rec["error"] = str(e)[:120]
             print(f"[续填] #{i} 出错: {str(e)[:150]}", flush=True)
+        finally:
+            if page:
+                page.close()
         out.append(rec)
     ok = [r for r in out if r.get("state") == "form" and not r.get("error")]
     print(f"[续填] 结束：成功 {len(ok)} / 共 {len(out)}", flush=True)
@@ -1608,10 +1675,11 @@ def save_draft(page):
     return "saved:" + str(msg or "")
 
 
-def open_create_tab():
+def open_create_tab(cfg=None):
     """新开一个发布页标签，并绑定 Page 到该标签（并发上货时每个商品一个标签）。"""
     from cdp_client import open_tab
-    info = open_tab(CREATE_URL)
+    create_url = _apply_browser_cfg(cfg)
+    info = open_tab(create_url)
     tid = info.get("id")
     if not tid:
         raise RuntimeError("新开标签失败")
@@ -1665,9 +1733,11 @@ def run_fill(cfg, collected, image_dir, skip_ai=False, page=None, skip_ai_parse=
              with_video=False):
     """完整填写流程。返回结构化结果；绝不点击发布。
     page 传入时在该标签页操作（并发模式），否则复用/新建发布页标签。"""
+    _apply_browser_cfg(cfg)
+    min_mb = int((cfg or {}).get("min_free_mb", 1200))
     if page is None:
-        mem_guard()
-        page = get_page()
+        mem_guard(min_mb)
+        page = get_page(cfg)
     init(page)
     # 若落在新版「复杂信息」UI，先切回旧版素材页
     result_old = {"switched": ensure_old_version(page)}
@@ -1723,7 +1793,12 @@ def run_fill(cfg, collected, image_dir, skip_ai=False, page=None, skip_ai_parse=
     result["stage"]["detected"] = "form" if at_form else "material"
 
     if not skip_ai and not at_form:
-        result["stage"]["material"] = fill_material_stage(page, title, prepared, skip_ai_parse=skip_ai_parse, cfg=cfg)
+        try:
+            result["stage"]["material"] = fill_material_stage(page, title, prepared, skip_ai_parse=skip_ai_parse, cfg=cfg)
+        except SkipProduct as e:
+            if "品牌" in e.reason:
+                _abort_skip(page, e.reason, result)
+            raise
         print("[填表] 推进表单（成形即填，不干等）…", flush=True)
         result["stage"]["ai_form_ready"] = (
             result["stage"]["material"].get("form_ready")

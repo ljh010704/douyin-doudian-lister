@@ -94,7 +94,7 @@ def prepare_images(images, workdir, cfg=None):
         except Exception:
             continue
 
-    if cfg.get("make_34_main", True) and main_jpgs:
+    if cfg.get("make_3to4_main", cfg.get("make_34_main", True)) and main_jpgs:
         # 5 张主图全部生成 3:4 版本（主图3:4 最多 5 个槽位）
         for i, src in enumerate(main_jpgs[:5], 1):
             dst = os.path.join(workdir, f"main_3to4_{i}.jpg")

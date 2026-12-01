@@ -176,9 +176,11 @@ class App:
         if len(links) > 20 and not messagebox.askyesno(
                 "数量较多", f"共 {len(links)} 个商品，确认全部处理？"):
             return
+        skip_ai = bool(self.skip_ai.get())
+        with_video = bool(self.with_video.get())
         self._set_busy(True)
         self._append("\n" + "=" * 64 + "\n")
-        threading.Thread(target=self._batch, args=(links,), daemon=True).start()
+        threading.Thread(target=self._batch, args=(links, skip_ai, with_video), daemon=True).start()
 
     def resume(self):
         """给已打开的发布页补填（人工选好标品/表单已生成后用）。"""
@@ -189,8 +191,9 @@ class App:
         threading.Thread(target=self._resume_worker, daemon=True).start()
 
     def _resume_worker(self):
-        old_stdout = sys.stdout
-        sys.stdout = QueueWriter(self.q)
+        old_stdout, old_stderr = sys.stdout, sys.stderr
+        writer = QueueWriter(self.q)
+        sys.stdout = sys.stderr = writer
         try:
             with open(os.path.join(BASE_DIR, "config.json"), encoding="utf-8") as f:
                 cfg = json.load(f)
@@ -205,16 +208,20 @@ class App:
             self.log(tb)
             self.q.put(("error", "续填失败：" + tb.strip().splitlines()[-1]))
         finally:
-            sys.stdout = old_stdout
+            sys.stdout, sys.stderr = old_stdout, old_stderr
 
-    def _batch(self, links):
-        old_stdout = sys.stdout
-        sys.stdout = QueueWriter(self.q)
+    def _batch(self, links, skip_ai=False, with_video=False):
+        old_stdout, old_stderr = sys.stdout, sys.stderr
+        writer = QueueWriter(self.q)
+        sys.stdout = sys.stderr = writer
         try:
             with open(os.path.join(BASE_DIR, "config.json"), encoding="utf-8") as f:
                 cfg = json.load(f)
+            cdp_base = (cfg.get("browser") or {}).get("cdp_base")
+            if cdp_base:
+                cdp_client.configure(cdp_base)
             self._status("准备浏览器…")
-            self._ensure_browser()
+            self._ensure_browser(cdp_base=cdp_base)
             self._check_login()
 
             self.log(f"[批量] 共 {len(links)} 个商品，最多 {MAX_PARALLEL} 个并行")
@@ -222,9 +229,6 @@ class App:
             collect_lock = threading.Lock()
             results = []
             lock = threading.Lock()
-
-            skip_ai = bool(self.skip_ai.get())
-            with_video = bool(self.with_video.get())
 
             def worker(idx, link):
                 with sem:
@@ -251,11 +255,12 @@ class App:
             self.log(tb)
             self.q.put(("error", "批量执行失败，详见日志。\n\n" + tb.strip().splitlines()[-1]))
         finally:
-            sys.stdout = old_stdout
+            sys.stdout, sys.stderr = old_stdout, old_stderr
 
     def _one(self, idx, link, cfg, collect_lock, results, lock, skip_ai=False, with_video=False):
         tag = f"[商品{idx}]"
         rec = {"idx": idx, "link": link, "status": "error", "msg": ""}
+        page = None
         try:
             self.log(f"{tag} 采集: {link}")
             run_dir = os.path.join(BASE_DIR, cfg.get("workdir", "runs"),
@@ -272,7 +277,7 @@ class App:
                 json.dump(collected, f, ensure_ascii=False, indent=2)
 
             self.log(f"{tag} 开新标签页填表…")
-            page = doudian.open_create_tab()
+            page = doudian.open_create_tab(cfg)
             result = doudian.run_fill(cfg, collected,
                                       os.path.join(run_dir, "prepared"), page=page,
                                       skip_ai_parse=skip_ai, with_video=with_video)
@@ -298,27 +303,24 @@ class App:
             self.log(f"{tag} 失败：{str(e)[:200]}")
             self.log(traceback.format_exc()[-800:])
         finally:
+            if page is not None:
+                page.close()
             with lock:
                 results.append(rec)
 
-    def _ensure_browser(self):
+    def _ensure_browser(self, cdp_base=None):
+        if cdp_base:
+            cdp_client.configure(cdp_base)
         if cdp_client.is_available():
             self.log("[环境] 调试浏览器已在运行")
             return
         exe = find_browser()
         if not exe:
             raise RuntimeError("没找到 Chrome 或 Edge，请先安装 Chrome。")
-        self.log(f"[环境] 启动浏览器: {exe}")
-        subprocess.Popen([exe, "--remote-debugging-port=9222", "--disable-gpu",
-                          "--restore-last-session",
-                          f"--user-data-dir={PROFILE_DIR}", "https://www.douyin.com"],
-                         close_fds=True)
-        for _ in range(40):
-            time.sleep(1)
-            if cdp_client.is_available():
-                self.log("[环境] 浏览器已就绪")
-                time.sleep(3)
-                return
+        self.log(f"[环境] 独立启动浏览器: {exe}")
+        if cdp_client.ensure_browser(timeout=40, cdp_base=cdp_base):
+            self.log("[环境] 浏览器已就绪")
+            return
         raise RuntimeError("浏览器启动超时，请双击 start_chrome_debug.bat 后重试。")
 
     def _check_login(self):
